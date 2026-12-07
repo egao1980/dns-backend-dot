@@ -116,7 +116,9 @@
           (handler-bind ((dns-exchange-failed
                            (lambda (c) (push (dns-exchange-failed-error c) seen))))
             (ok (equal '("192.0.2.1") (addresses (resolve "a.test" :a :resolver r)))))
-          (ok (typep (first seen) 'dns-transport-error) "the dead server's error was announced")))))
+          ;; refused at once on Unix; Windows retries a closed port until the timeout
+          (ok (typep (first seen) '(or dns-transport-error dns-timeout))
+              (format nil "the dead server's error was announced: ~a" seen))))))
   (testing "a server that never answers times out"
     (with-dot-server (srv :silent t)
       (with-resolver (r (list (local-server srv)) :timeout 0.5 :attempts 1)
