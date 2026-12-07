@@ -1,0 +1,88 @@
+# dns-backend-dot
+
+DNS over TLS (RFC 7858) for [dns-protocol](https://github.com/egao1980/dns-protocol):
+the Android "Private DNS" model. Queries go to port 853 over TLS
+(io-socket/tls, cl-stack-ssl's OpenSSL), the server's certificate is checked
+against its name, and nothing is sent in clear unless you ask for it.
+
+```lisp
+(asdf:load-system "dns-backend-dot")
+
+(let ((r (dns-backend-dot:make-dot-resolver
+          '(("dns.quad9.net" :addresses ("9.9.9.9" "149.112.112.112"))
+            ("one.one.one.one" :addresses ("1.1.1.1" "1.0.0.1"))))))
+  (dns-protocol:resolve "example.com" :mx :resolver r))
+```
+
+Loading the system does not touch `*dns-resolver*`; bind or set it to a
+DoT resolver to make it the default.
+
+## Servers
+
+A server is a name, `("name" :addresses (…) :port 853 :pins (…))`, or a
+`dot-server` (`make-dot-server`).
+
+- The name is the authentication name (RFC 8310 §8): sent as SNI, checked
+  against the certificate (chain and name).
+- `:addresses`: bootstrap IPs. With them the resolver's own name needs no
+  plain DNS lookup. Without them the name is dialled (the OS resolves it).
+- `:pins`: SPKI SHA-256 pins, base64 (RFC 7858 §4.2, the RFC 7469 form). The
+  server's key must be one of them. `spki-pin` computes one from a
+  certificate file or DER octets, with crypto-protocol; it matches
+  `openssl x509 -pubkey | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64`.
+
+## Options (`make-dot-resolver`)
+
+| Key | |
+|-----|--|
+| `:ca-file` | trust these CAs instead of the OS store |
+| `:certificate`, `:key`, `:password` | client certificate (mutual TLS) |
+| `:pins` | pins for every server without its own |
+| `:padding` | query padding block, default 128 (RFC 7830 / 8467); NIL for none |
+| `:privacy` | `:strict` (default) or `:opportunistic` |
+| `:fallback` | plain resolver for opportunistic mode |
+| `:timeout`, `:attempts`, `:lifetime`, `:rotate`, `:search`, `:ndots` | as `dns-protocol:server-resolver` |
+
+The failover across servers, retries, search list, padding and privacy modes
+are dns-protocol's `server-resolver` (0.3.0); this backend implements its
+`resolver-exchange`.
+
+**Privacy.** Strict mode (RFC 8310 §5): a server that does not authenticate
+is a failure; the query never goes out in clear, and a `:fallback` is an
+error. Opportunistic mode, only when asked: an authentication failure goes on
+encrypted but unchecked, and when every server failed the `:fallback`
+resolver is asked. Each step warns with `dns-privacy-downgrade`.
+
+**Connections.** One TLS connection per server, kept and reused (RFC 7766).
+Queries on it are pipelined: each gets its own id and the answers are matched
+by id in whatever order they come (RFC 7858 §3.3). Threads share the
+connection. A reused connection the server closed meanwhile is redialled
+once. `query-pipelined` sends a list of queries before reading any answer.
+`close-dot-resolver` closes the connections.
+
+## Conditions
+
+dns-protocol's: `dns-tls-authentication-error` (untrusted chain, wrong name),
+`dns-tls-pin-error`, `dns-tls-error` (handshake), `dns-transport-error`
+(connection refused or lost, mutual TLS refused), `dns-timeout`. Each failed
+exchange is announced with `dns-exchange-failed`; when every server failed,
+`dns-no-nameservers` lists them.
+
+## Tests
+
+A loopback DoT server inside the suite (io-socket `tls-accept`, a test CA in
+`tests/certs/`) answers from a small zone: padding on the wire, reuse,
+pipelining out of order, threads on one connection, wrong name, untrusted CA,
+pins, mutual TLS, failover from a dead server, timeouts, strict and
+opportunistic mode, search list.
+
+Live queries to Cloudflare and Quad9 only with `DNS_LIVE_TESTS=1`.
+
+## Not yet
+
+- DNS over QUIC (RFC 9250), discovery of encrypted resolvers (DDR, RFC 9462).
+- Authentication name as an IP address (SNI is a host name).
+
+## Changes
+
+- 0.1.0: first release.

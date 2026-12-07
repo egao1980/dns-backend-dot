@@ -1,0 +1,12 @@
+.cl-repository/
+cl-repo.lock
+*.fasl
+*~
+.DS_Store
+.qlot/
+*.dx64fsl
+*.lx64fsl
+*.wx64fsl
+__pycache__/
+*.pyc
+cl-repo.lock
