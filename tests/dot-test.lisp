@@ -72,13 +72,15 @@
     (with-dot-server (srv)
       (with-resolver (r (list (local-server srv :name "wrong.test")))
         (let ((errors (failure-errors (lambda () (resolve "a.test" :a :resolver r)))))
-          (ok (typep (first errors) 'dns-tls-authentication-error) (format nil "~a" errors)))
+          (ok (typep (first errors) 'dns-tls-authentication-error) (format nil "~a" errors))
+          (ok (search "not for this name" (princ-to-string (first errors))) "says why"))
         (ok (null (ts-queries srv))))))
   (testing "untrusted CA refused"
     (with-dot-server (srv :cert "rogue.crt" :key "rogue.key")
       (with-resolver (r (list (local-server srv)))
-        (ok (typep (first (failure-errors (lambda () (resolve "a.test" :a :resolver r))))
-                   'dns-tls-authentication-error))
+        (let ((e (first (failure-errors (lambda () (resolve "a.test" :a :resolver r))))))
+          (ok (typep e 'dns-tls-authentication-error) (format nil "~a" e))
+          (ok (search "not trusted" (princ-to-string e)) "says why"))
         (ok (null (ts-queries srv))))))
   (testing "pins"
     (with-dot-server (srv)
