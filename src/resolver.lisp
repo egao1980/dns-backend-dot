@@ -110,7 +110,7 @@ plain FALLBACK resolver (see SERVER-RESOLVER)."
 (defun %ssl-context (resolver)
   "The resolver's SSL_CTX: its CA file, else the OS store (cl-stack-ssl).
 OpenSSL does not stop the handshake on a bad chain (verify mode none);
-cl+ssl checks chain and name right after it when authenticating, so an
+%AUTHENTICATE checks chain and name right after it when authenticating, so an
 opportunistic retry can go on without the check."
   (bt:with-lock-held ((%lock resolver))
     (or (%context resolver)
@@ -124,25 +124,30 @@ opportunistic retry can go on without the check."
                 (cl-stack-ssl:apply-tls-defaults :context ctx)
                 ctx)))))
 
-(defun %peer-der (ssl-stream)
-  "DER octets of the certificate the server sent."
-  (let ((x509 (cl+ssl:ssl-stream-x509-certificate ssl-stream)))
-    (when (or (null x509) (cffi:null-pointer-p x509))
-      (error 'dns-tls-authentication-error :message "the server sent no certificate"))
-    (unwind-protect
-         (let ((len (cffi:foreign-funcall "i2d_X509" :pointer x509 :pointer (cffi:null-pointer) :int)))
-           (cffi:with-foreign-objects ((buf :uint8 len) (pp :pointer))
-             (setf (cffi:mem-ref pp :pointer) buf)
-             (cffi:foreign-funcall "i2d_X509" :pointer x509 :pointer pp :int)
-             (let ((der (make-array len :element-type '(unsigned-byte 8))))
-               (dotimes (i len der)
-                 (setf (aref der i) (cffi:mem-aref buf :uint8 i))))))
-      (cffi:foreign-funcall "X509_free" :pointer x509 :void))))
+(defun %authenticate (server ssl-stream)
+  "Check SERVER's certificate on SSL-STREAM as cl+ssl's :verify :required
+would (cl-stack-ssl:ssl-verify-peer: present, chain, name), then its pins.
+Signals DNS-TLS-AUTHENTICATION-ERROR or DNS-TLS-PIN-ERROR."
+  (let* ((ssl (cl-stack-ssl:ssl-stream-handle ssl-stream))
+         (der (cl-stack-ssl:ssl-peer-certificate ssl)))
+    (unless der
+      (error 'dns-tls-authentication-error :server server
+                                           :message "the server sent no certificate"))
+    (handler-case (cl-stack-ssl:ssl-verify-peer ssl (dot-server-name server))
+      (cl-stack-ssl:ssl-verify-error (e)
+        (error 'dns-tls-authentication-error
+               :server server :cause e
+               :message (if (cl-stack-ssl:ssl-verify-error-code e)
+                            "certificate not trusted"
+                            "certificate is not for this name"))))
+    (%check-pins server der)))
 
-(defun %check-pins (server ssl-stream)
+(defun %check-pins (server der)
+  "Signal DNS-TLS-PIN-ERROR unless DER, the server's certificate, has one of
+SERVER's pins (when it has any)."
   (let ((pins (dot-server-pins server)))
     (when pins
-      (let ((actual (certificate-der-spki-pin (%peer-der ssl-stream))))
+      (let ((actual (certificate-der-spki-pin der)))
         (unless (member actual pins :test #'string=)
           (error 'dns-tls-pin-error :server server :pins pins :actual actual))))))
 
@@ -164,14 +169,15 @@ DNS-TRANSPORT-ERROR."
                               (cl+ssl:make-ssl-client-stream
                                (io-socket:deadline-stream-fd raw)
                                :hostname (dot-server-name server)
-                               :verify (if authenticate :required nil)
+                               ;; checked by %authenticate, with cl-stack-ssl
+                               :verify nil
                                :certificate (and certificate (namestring certificate))
                                :key (and key (namestring key))
                                :password password))))
                      (setf ssl (cl+ssl:with-global-context ((%ssl-context resolver))
                                  (handshake))))
                    (when authenticate
-                     (%check-pins server ssl))
+                     (%authenticate server ssl))
                    (let ((tls (io-socket:wrap-tls ssl raw)))
                      (setf ok t)
                      (return-from %dial
@@ -179,19 +185,7 @@ DNS-TRANSPORT-ERROR."
                (dns-error (e) (setf failure e))
                (io-socket:io-timeout (e)
                  (setf failure (make-condition 'dns-timeout :seconds timeout :cause e)))
-               (cl+ssl:ssl-error-verify (e)
-                 (setf failure (make-condition 'dns-tls-authentication-error
-                                               :server server :cause e
-                                               :message "certificate not trusted")))
-               (cl+ssl::hostname-verification-error (e)
-                 (setf failure (make-condition 'dns-tls-authentication-error
-                                               :server server :cause e
-                                               :message "certificate is not for this name")))
-               (cl+ssl::server-certificate-missing (e)
-                 (setf failure (make-condition 'dns-tls-authentication-error
-                                               :server server :cause e
-                                               :message "the server sent no certificate")))
-               (cl+ssl::cl+ssl-error (e)
+               ((or cl-stack-ssl:cl+ssl-error cl-stack-ssl:ssl-io-error) (e)
                  (setf failure (make-condition 'dns-tls-error :server server :cause e
                                                               :message "TLS handshake failed")))
                (io-protocol:io-error (e)
