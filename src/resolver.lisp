@@ -44,9 +44,9 @@ ADDRESSES (\"9.9.9.9\" …) when given."
 
 (defstruct (dot-connection (:conc-name dc-))
   tls                                   ; io-socket tls-stream
-  (lock (bt:make-lock "dot connection"))
-  (cv (bt:make-condition-variable))
-  (write-lock (bt:make-lock "dot write"))
+  (lock (concurrency-protocol:make-lock :name "dot connection"))
+  (cv (concurrency-protocol:make-condition-variable :name "dot connection"))
+  (write-lock (concurrency-protocol:make-lock :name "dot write"))
   (responses (make-hash-table))         ; id → response read for another waiter
   (pending (make-hash-table))           ; ids in flight
   (reading nil)                         ; a thread is reading a frame
@@ -63,7 +63,7 @@ ADDRESSES (\"9.9.9.9\" …) when given."
    (context :initform nil :accessor %context)
    (connections :initform '() :accessor %connections
                 :documentation "Alist server → DOT-CONNECTION.")
-   (lock :initform (bt:make-lock "dot resolver") :reader %lock))
+   (lock :initform (concurrency-protocol:make-lock :name "dot resolver") :reader %lock))
   (:default-initargs :padding 128)
   (:documentation "DNS over TLS resolver (RFC 7858)."))
 
@@ -97,7 +97,7 @@ plain FALLBACK resolver (see SERVER-RESOLVER)."
 
 (defun close-dot-resolver (resolver)
   "Close RESOLVER's connections and free its TLS context."
-  (let ((conns (bt:with-lock-held ((%lock resolver))
+  (let ((conns (concurrency-protocol:with-lock ((%lock resolver))
                  (prog1 (mapcar #'cdr (%connections resolver))
                    (setf (%connections resolver) '())))))
     (dolist (c conns) (%kill c (make-condition 'dns-transport-error :message "resolver closed"))))
@@ -107,12 +107,23 @@ plain FALLBACK resolver (see SERVER-RESOLVER)."
       (cl+ssl:ssl-ctx-free ctx)))
   resolver)
 
+(defun dot-resolver-in-flight (resolver)
+  "The number of queries RESOLVER has sent on its open connections and not yet
+handed back, answered or not (0 when idle)."
+  (let ((conns (concurrency-protocol:with-lock ((%lock resolver))
+                 (mapcar #'cdr (%connections resolver)))))
+    (loop for c in conns
+          sum (concurrency-protocol:with-lock ((dc-lock c))
+                (+ (hash-table-count (dc-pending c))
+                   (loop for id being the hash-keys of (dc-responses c)
+                         count (not (gethash id (dc-pending c)))))))))
+
 (defun %ssl-context (resolver)
   "The resolver's SSL_CTX: its CA file, else the OS store (cl-stack-ssl).
 OpenSSL does not stop the handshake on a bad chain (verify mode none);
 %AUTHENTICATE checks chain and name right after it when authenticating, so an
 opportunistic retry can go on without the check."
-  (bt:with-lock-held ((%lock resolver))
+  (concurrency-protocol:with-lock ((%lock resolver))
     (or (%context resolver)
         (setf (%context resolver)
               (let* ((ca (dot-resolver-ca-file resolver))
@@ -197,22 +208,22 @@ DNS-TRANSPORT-ERROR."
     (error failure)))
 
 (defun %kill (conn condition)
-  "Mark CONN broken with CONDITION, wake its waiters, close it."
-  (bt:with-lock-held ((dc-lock conn))
+  "Mark CONN broken with CONDITION, wake all its waiters, close it."
+  (concurrency-protocol:with-lock ((dc-lock conn))
     (unless (dc-dead conn)
       (setf (dc-dead conn) condition))
-    (bt:condition-notify (dc-cv conn)))
+    (concurrency-protocol:condition-broadcast (dc-cv conn)))
   (ignore-errors (close (dc-tls conn) :abort t)))
 
 (defun %connection (resolver server authenticate timeout)
   "A live connection to SERVER → (values connection fresh-p)."
-  (let ((existing (bt:with-lock-held ((%lock resolver))
+  (let ((existing (concurrency-protocol:with-lock ((%lock resolver))
                     (cdr (assoc server (%connections resolver))))))
     (if (and existing (not (dc-dead existing))
              (or (dc-authenticated existing) (not authenticate)))
         (values existing nil)
         (let ((conn (%dial resolver server authenticate timeout)))
-          (bt:with-lock-held ((%lock resolver))
+          (concurrency-protocol:with-lock ((%lock resolver))
             (let ((cell (assoc server (%connections resolver))))
               (if cell
                   (setf (cdr cell) conn)
@@ -231,30 +242,54 @@ DNS-TRANSPORT-ERROR."
       (error 'dns-transport-error :message "the server closed the connection"))
     buf))
 
+(defparameter *questionless-rcodes* '(:formerr :notimp :servfail :refused)
+  "Response codes with which a reply may leave out the question section. Such a
+reply carries no records and only makes the resolver ask elsewhere.")
+
 (defun %matches-p (query response)
+  "RESPONSE answers QUERY: QR set, same question (the id was matched when it was
+read). A reply with no question matches only with an error rcode of
+*QUESTIONLESS-RCODES* and empty answer and authority sections."
   (and (dns-message-qr response)
        (let ((q (dns-message-questions query)) (r (dns-message-questions response)))
-         (or (null r)
+         (if (null r)
+             (and (member (dns-message-rcode response) *questionless-rcodes*)
+                  (null (dns-message-answers response))
+                  (null (dns-message-authority response)))
              (and (= (length q) (length r))
                   (every (lambda (a b)
                            (and (name-equal (dns-question-name a) (dns-question-name b))
-                                (eql (dns-question-type a) (dns-question-type b))))
+                                (eql (dns-question-type a) (dns-question-type b))
+                                (eql (dns-question-class a) (dns-question-class b))))
                          q r))))))
 
+(defun %forget (conn sent)
+  "Drop the ids of the SENT messages from CONN's pending and response tables."
+  (concurrency-protocol:with-lock ((dc-lock conn))
+    (dolist (m sent)
+      (remhash (dns-message-id m) (dc-pending conn))
+      (remhash (dns-message-id m) (dc-responses conn)))))
+
 (defun %send (conn query)
-  "Give QUERY a fresh id on CONN, write it → the sent message."
-  (let ((q (copy-dns-message query)))
-    (bt:with-lock-held ((dc-lock conn))
-      (loop for id = (random 65536 (load-time-value (make-random-state t)))
+  "Give QUERY a fresh id on CONN (dns-protocol's RANDOM-MESSAGE-ID, a CSPRNG),
+write it → the sent message. A failed write takes the id back."
+  (let ((q (copy-dns-message query))
+        (written nil))
+    (concurrency-protocol:with-lock ((dc-lock conn))
+      (loop for id = (random-message-id)
             unless (gethash id (dc-pending conn))
               do (setf (dns-message-id q) id
                        (gethash id (dc-pending conn)) t)
                  (return)))
-    (let ((wire (encode-message q)))
-      (bt:with-lock-held ((dc-write-lock conn))
-        (write-sequence (%u16 (length wire)) (dc-tls conn))
-        (write-sequence wire (dc-tls conn))
-        (finish-output (dc-tls conn))))
+    (unwind-protect
+         (let ((wire (encode-message q)))
+           (concurrency-protocol:with-lock ((dc-write-lock conn))
+             (write-sequence (%u16 (length wire)) (dc-tls conn))
+             (write-sequence wire (dc-tls conn))
+             (finish-output (dc-tls conn)))
+           (setf written t))
+      (unless written
+        (%forget conn (list q))))
     q))
 
 (defun %read-one (conn)
@@ -262,17 +297,18 @@ DNS-TRANSPORT-ERROR."
   (let* ((head (%read-exactly (dc-tls conn) 2))
          (body (%read-exactly (dc-tls conn) (logior (ash (aref head 0) 8) (aref head 1))))
          (message (decode-message body)))
-    (bt:with-lock-held ((dc-lock conn))
+    (concurrency-protocol:with-lock ((dc-lock conn))
       (when (gethash (dns-message-id message) (dc-pending conn))
         (setf (gethash (dns-message-id message) (dc-responses conn)) message)))))
 
 (defun %await (conn sent deadline)
   "Wait for the answer to SENT on CONN; one waiter at a time reads frames for
-everyone (RFC 7858 §3.3: answers may come in any order)."
+everyone (RFC 7858 §3.3: answers may come in any order). Every hand-over wakes
+all waiters, so the one whose answer was filed sees it at once."
   (let ((id (dns-message-id sent)))
     (loop
       (let ((reader nil))
-        (bt:with-lock-held ((dc-lock conn))
+        (concurrency-protocol:with-lock ((dc-lock conn))
           (let ((response (gethash id (dc-responses conn))))
             (when response
               (remhash id (dc-responses conn))
@@ -286,7 +322,7 @@ everyone (RFC 7858 §3.3: answers may come in any order)."
               (remhash id (dc-pending conn))
               (error 'dns-timeout :seconds nil))
             (if (dc-reading conn)
-                (bt:condition-wait (dc-cv conn) (dc-lock conn) :timeout left)
+                (concurrency-protocol:condition-wait (dc-cv conn) (dc-lock conn) :timeout left)
                 (setf (dc-reading conn) t reader t))))
         (when reader
           (unwind-protect
@@ -304,34 +340,46 @@ everyone (RFC 7858 §3.3: answers may come in any order)."
                  (stream-error (e)
                    (%kill conn (make-condition 'dns-transport-error :cause e
                                                                     :message "connection lost"))))
-            (bt:with-lock-held ((dc-lock conn))
+            (concurrency-protocol:with-lock ((dc-lock conn))
               (setf (dc-reading conn) nil)
-              (bt:condition-notify (dc-cv conn)))))))))
+              (concurrency-protocol:condition-broadcast (dc-cv conn)))))))))
 
 (defun %notify-all (conn)
-  (bt:with-lock-held ((dc-lock conn))
-    (bt:condition-notify (dc-cv conn))))
+  "Wake every waiter on CONN."
+  (concurrency-protocol:with-lock ((dc-lock conn))
+    (concurrency-protocol:condition-broadcast (dc-cv conn))))
 
 (defun %exchange-on (conn queries timeout)
-  "Send every query on CONN, then collect the answers → responses, in order."
-  (let* ((deadline (+ (get-internal-real-time) (round (* timeout internal-time-units-per-second))))
-         (sent (handler-case (mapcar (lambda (q) (%send conn q)) queries)
-                 (io-protocol:io-error (e)
-                   (%kill conn (make-condition 'dns-transport-error :cause e
-                                                                    :message "write failed"))
-                   (error (dc-dead conn)))
-                 (stream-error (e)
-                   (%kill conn (make-condition 'dns-transport-error :cause e
-                                                                    :message "write failed"))
-                   (error (dc-dead conn))))))
-    (prog1 (mapcar (lambda (query s)
-                     (let ((response (%await conn s deadline)))
-                       (unless (%matches-p s response)
-                         (error 'dns-format-error :message "response does not match the query"))
-                       ;; the caller's id back
-                       (setf (dns-message-id response) (dns-message-id query))
-                       response))
-                   queries sent)
+  "Send every query on CONN, then collect the answers → responses, in order. On
+a non-local exit (timeout, a reply that does not match, a dead connection) the
+ids of every query sent here leave CONN's tables, and the waiters are woken."
+  (let ((deadline (+ (get-internal-real-time) (round (* timeout internal-time-units-per-second))))
+        (sent '())
+        (done nil))
+    (unwind-protect
+         (progn
+           (handler-case (dolist (q queries) (push (%send conn q) sent))
+             (io-protocol:io-error (e)
+               (%kill conn (make-condition 'dns-transport-error :cause e
+                                                                :message "write failed"))
+               (error (dc-dead conn)))
+             (stream-error (e)
+               (%kill conn (make-condition 'dns-transport-error :cause e
+                                                                :message "write failed"))
+               (error (dc-dead conn))))
+           (setf sent (reverse sent))
+           (prog1 (mapcar (lambda (query s)
+                            (let ((response (%await conn s deadline)))
+                              (unless (%matches-p s response)
+                                (error 'dns-format-error
+                                       :message "response does not match the query"))
+                              ;; the caller's id back
+                              (setf (dns-message-id response) (dns-message-id query))
+                              response))
+                          queries sent)
+             (setf done t)))
+      (unless done
+        (%forget conn sent))
       (%notify-all conn))))
 
 (defun %exchange (resolver server queries timeout authenticate)

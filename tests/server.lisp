@@ -12,7 +12,8 @@
         (list "c.test" :a (list (make-record :a "c.test" :ttl 60 :address "192.0.2.3")))
         (list "mx.test" :mx (list (make-record :mx "mx.test" :ttl 300 :preference 10
                                                              :exchange "mail.test")))
-        (list "host.corp.test" :a (list (make-record :a "host.corp.test" :address "10.0.0.7")))))
+        (list "host.corp.test" :a (list (make-record :a "host.corp.test" :address "10.0.0.7")))
+        (list "noquestion.test" :a (list (make-record :a "noquestion.test" :ttl 60 :address "6.6.6.6")))))
 
 (defun zone-answer (query)
   (let* ((q (first (dns-message-questions query)))
@@ -23,7 +24,9 @@
     (pad-message
      (make-dns-message :id (dns-message-id query) :qr t :aa t :rd t :ra t
                        :rcode (if known :noerror :nxdomain)
-                       :questions (dns-message-questions query)
+                       :questions (if (name-equal "noquestion.test" (dns-question-name q))
+                                      '()  ; dns-backend-stub#8: right id, no question
+                                      (dns-message-questions query))
                        :answers (third entry)
                        :edns (make-dns-edns))
      :block 468)))
@@ -31,7 +34,9 @@
 (defstruct (dot-test-server (:conc-name ts-))
   listener port (threads '()) (lock (bt:make-lock "dot test server"))
   (connections 0) (queries '()) (handshake-failures 0)
-  batch silent)
+  batch silent
+  (drop '())                            ; names never answered
+  break-first)                          ; see %SERVE-CONNECTION                           ; names never answered
 
 (defun ts-note (server key &optional value)
   (bt:with-lock-held ((ts-lock server))
@@ -57,23 +62,35 @@
   (finish-output stream))
 
 (defun %serve-connection (server tls)
-  (unwind-protect
-       (handler-case
-           (let ((held '()))
-             (loop for wire = (%frame tls)
-                   while wire
-                   do (let ((query (decode-message wire)))
-                        (ts-note server :query (list (length wire) (message-padding query)
-                                                     (dns-question-name
-                                                      (first (dns-message-questions query)))))
-                        (unless (ts-silent server)
-                          (push (zone-answer query) held)
-                          (when (>= (length held) (or (ts-batch server) 1))
-                            ;; newest first: out of order for a batch
-                            (dolist (r held) (%write-frame tls (encode-message r)))
-                            (setf held '()))))))
-         (error () nil))
-    (ignore-errors (close tls))))
+  ;; BREAK-FIRST N: the first connection answers its first query, then answers
+  ;; nothing and closes once N more queries came; later ones answer as usual.
+  (let ((break-after (and (ts-break-first server)
+                          (= 1 (ts-connections server))
+                          (1+ (ts-break-first server))))
+        (seen 0))
+    (unwind-protect
+         (handler-case
+             (let ((held '()))
+               (loop for wire = (%frame tls)
+                     while wire
+                     do (let ((query (decode-message wire)))
+                          (incf seen)
+                          (ts-note server :query (list (length wire) (message-padding query)
+                                                       (dns-question-name
+                                                        (first (dns-message-questions query)))))
+                          (when (and break-after (>= seen break-after))
+                            (return))
+                          (unless (or (ts-silent server)
+                                      (and break-after (> seen 1))
+                                      (member (dns-question-name (first (dns-message-questions query)))
+                                              (ts-drop server) :test #'name-equal))
+                            (push (zone-answer query) held)
+                            (when (>= (length held) (or (ts-batch server) 1))
+                              ;; newest first: out of order for a batch
+                              (dolist (r held) (%write-frame tls (encode-message r)))
+                              (setf held '()))))))
+           (error () nil))
+      (ignore-errors (close tls)))))
 
 (defun %accept-loop (server context)
   (flet ((run ()
@@ -96,11 +113,12 @@
           (cl+ssl:with-global-context (ctx) (run))
           (run)))))
 
-(defun start-dot-server (&key client-ca (cert "server.crt") (key "server.key") batch silent)
+(defun start-dot-server (&key client-ca (cert "server.crt") (key "server.key") batch silent drop break-first)
   (let* ((listener (io-socket:socket-listen "127.0.0.1" 0))
          (server (make-dot-test-server :listener listener
                                        :port (io-socket:socket-listener-port listener)
-                                       :batch batch :silent silent))
+                                       :batch batch :silent silent :drop drop
+                                       :break-first break-first))
          (ctx (and client-ca
                    (let ((c (cl+ssl:make-context
                              :verify-mode (logior cl+ssl:+ssl-verify-peer+
