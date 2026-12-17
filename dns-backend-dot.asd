@@ -1,11 +1,11 @@
 (defsystem "dns-backend-dot"
-  :version "0.1.1"
+  :version "0.2.0"
   :description "DNS over TLS (RFC 7858) for dns-protocol: port 853 over io-socket/tls, certificate and SPKI pin checks, mutual TLS, connection reuse and pipelining, EDNS padding"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ((:version "dns-protocol" "0.3.0")
+  :depends-on ((:version "dns-protocol" "0.4.0")
                "io-protocol" (:version "io-socket" "0.7.0") "io-socket/tls"
-               (:version "cl-stack-ssl" "3.5.9.16") "bordeaux-threads"
+               (:version "cl-stack-ssl" "3.5.9.16") (:version "concurrency-protocol" "0.1.1")
                (:version "crypto-protocol" "0.5.1") "crypto-backend-ironclad"
                "encoding-protocol")
   :serial t

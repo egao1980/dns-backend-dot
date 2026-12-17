@@ -59,6 +59,11 @@ by id in whatever order they come (RFC 7858 §3.3). Threads share the
 connection. A reused connection the server closed meanwhile is redialled
 once. `query-pipelined` sends a list of queries before reading any answer.
 `close-dot-resolver` closes the connections.
+Ids come from dns-protocol's `random-message-id` (a CSPRNG). Every waiter
+on a connection is woken when an answer is filed or the connection dies; a
+failed call drops the ids it sent. `dot-resolver-in-flight` counts the
+queries still in flight. A reply with no question is taken only as a bare
+FORMERR / NOTIMP / SERVFAIL / REFUSED.
 
 ## Conditions
 
@@ -85,4 +90,5 @@ Live queries to Cloudflare and Quad9 only with `DNS_LIVE_TESTS=1`.
 
 ## Changes
 
+- 0.2.0: all waiters woken on hand-over and on a dead connection; ids of a failed call no longer leak (#3); CSPRNG ids (dns-protocol 0.4.0); question-less replies refused unless bare errors; `dot-resolver-in-flight`; locks and condition variables from concurrency-protocol.
 - 0.1.0: first release.

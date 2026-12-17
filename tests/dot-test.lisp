@@ -67,6 +67,94 @@
                     always (equal (aref results i) (if (evenp i) '("192.0.2.1") '("192.0.2.2")))))
           (ok (= 1 (ts-connections srv))))))))
 
+(defun %seconds-since (start)
+  (/ (- (get-internal-real-time) start) internal-time-units-per-second))
+
+(deftest waiters-all-woken
+  ;; #3 (a): four threads on one connection, answered newest first. Each call
+  ;; returns when its answer is read, well before the 2 s timeout.
+  (with-dot-server (srv :batch 4)
+    (with-resolver (r (list (local-server srv)) :attempts 1)
+      (query-pipelined r (list (make-query "a.test" :a) (make-query "b.test" :a)
+                               (make-query "c.test" :a) (make-query "a.test" :aaaa)))
+      (dotimes (round 3)
+        (let* ((names '(("a.test" :a "192.0.2.1") ("b.test" :a "192.0.2.2")
+                        ("c.test" :a "192.0.2.3") ("a.test" :aaaa "2001:db8::1")))
+               (results (make-array 4 :initial-element nil))
+               (threads (loop for i below 4
+                              collect (let ((i i))
+                                        (bt:make-thread
+                                         (lambda ()
+                                           (let ((start (get-internal-real-time))
+                                                 (spec (nth i names)))
+                                             (setf (aref results i)
+                                                   (list (handler-case
+                                                             (addresses (resolve (first spec) (second spec)
+                                                                                 :resolver r))
+                                                           (dns-error (e) e))
+                                                         (%seconds-since start))))))))))
+          (mapc #'bt:join-thread threads)
+          (ok (loop for i below 4
+                    always (equal (first (aref results i)) (list (third (nth i names)))))
+              (format nil "round ~d: every thread got its own answer" round))
+          (ok (loop for i below 4 always (< (second (aref results i)) 1.0))
+              (format nil "round ~d: no call waited for the timeout ~s" round
+                      (map 'list #'second results)))))
+      (ok (= 1 (ts-connections srv))))))
+
+(deftest dead-connection-wakes-every-waiter
+  ;; #3 (a): the shared connection closes with four queries in flight. Every
+  ;; waiter learns at once and redials; none sleeps to its 2 s timeout.
+  (with-dot-server (srv :break-first 4)
+    (with-resolver (r (list (local-server srv)) :attempts 1)
+      (resolve "a.test" :a :resolver r)
+      (let* ((specs '(("a.test" :a "192.0.2.1") ("b.test" :a "192.0.2.2")
+                      ("c.test" :a "192.0.2.3") ("a.test" :aaaa "2001:db8::1")))
+             (results (make-array 4 :initial-element nil))
+             (threads (loop for i below 4
+                            collect (let ((i i))
+                                      (bt:make-thread
+                                       (lambda ()
+                                         (let ((start (get-internal-real-time))
+                                               (spec (nth i specs)))
+                                           (setf (aref results i)
+                                                 (list (handler-case
+                                                           (addresses (resolve (first spec) (second spec)
+                                                                               :resolver r))
+                                                         (dns-error (e) e))
+                                                       (%seconds-since start))))))))))
+        (mapc #'bt:join-thread threads)
+        (ok (loop for i below 4
+                  always (equal (first (aref results i)) (list (third (nth i specs)))))
+            "every thread got its answer over a new connection")
+        (ok (loop for i below 4 always (< (second (aref results i)) 1.0))
+            (format nil "no call waited for the timeout ~s" (map 'list #'second results)))))))
+
+(deftest failed-pipeline-leaves-nothing-in-flight
+  ;; #3 (b): the first query times out; the ids of the other two are dropped.
+  (with-dot-server (srv :drop '("slow.test"))
+    (with-resolver (r (list (local-server srv)))
+      (ok (signals (query-pipelined r (list (make-query "slow.test" :a)
+                                            (make-query "a.test" :a)
+                                            (make-query "b.test" :a))
+                                    :timeout 0.5)
+                   'dns-timeout))
+      (ok (= 0 (dot-resolver-in-flight r)))))
+  (with-dot-server (srv)
+    (with-resolver (r (list (local-server srv)))
+      (ok (= 3 (length (query-pipelined r (list (make-query "a.test" :a)
+                                                (make-query "b.test" :a)
+                                                (make-query "c.test" :a))))))
+      (ok (= 0 (dot-resolver-in-flight r)) "after success too"))))
+
+(deftest reply-without-question-refused
+  ;; A NOERROR reply with records but no question is not the answer
+  ;; (dns-backend-stub#8, the same rule here).
+  (with-dot-server (srv)
+    (with-resolver (r (list (local-server srv)) :attempts 1)
+      (ok (signals (resolve "noquestion.test" :a :resolver r) 'dns-error))
+      (ok (= 0 (dot-resolver-in-flight r))))))
+
 (deftest certificate-checks
   (testing "wrong name refused, nothing sent"
     (with-dot-server (srv)
