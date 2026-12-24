@@ -1,5 +1,5 @@
 (defsystem "dns-backend-dot"
-  :version "0.2.0"
+  :version "0.3.0"
   :description "DNS over TLS (RFC 7858) for dns-protocol: port 853 over io-socket/tls, certificate and SPKI pin checks, mutual TLS, connection reuse and pipelining, EDNS padding"
   :author "Nikolai Matiushev"
   :license "MIT"

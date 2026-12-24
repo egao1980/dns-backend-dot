@@ -41,6 +41,7 @@ A server is a name, `("name" :addresses (…) :port 853 :pins (…))`, or a
 | `:padding` | query padding block, default 128 (RFC 7830 / 8467); NIL for none |
 | `:privacy` | `:strict` (default) or `:opportunistic` |
 | `:fallback` | plain resolver for opportunistic mode |
+| `:cache` | `nil` (default), `t` or a `dns-protocol:dns-cache`: dns-protocol's answer cache *(0.3.0)* |
 | `:timeout`, `:attempts`, `:lifetime`, `:rotate`, `:search`, `:ndots` | as `dns-protocol:server-resolver` |
 
 The failover across servers, retries, search list, padding and privacy modes
@@ -90,5 +91,6 @@ Live queries to Cloudflare and Quad9 only with `DNS_LIVE_TESTS=1`.
 
 ## Changes
 
+- 0.3.0: `:cache` (#8); responses checked with dns-protocol's `response-matches-query-p`, local copy dropped, dns-protocol 0.9.0 floor (#9).
 - 0.2.0: all waiters woken on hand-over and on a dead connection; ids of a failed call no longer leak (#3); CSPRNG ids (dns-protocol 0.4.0); question-less replies refused unless bare errors; `dot-resolver-in-flight`; locks and condition variables from concurrency-protocol.
 - 0.1.0: first release.
