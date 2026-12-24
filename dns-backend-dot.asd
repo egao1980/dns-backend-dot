@@ -5,7 +5,7 @@
   :license "MIT"
   :depends-on ((:version "dns-protocol" "0.11.0")
                (:version "ip-protocol" "0.3.0")
-               "io-protocol" (:version "io-socket" "0.7.0") "io-socket/tls"
+               "io-protocol" (:version "io-socket" "0.13.0") "io-socket/tls"
                (:version "cl-stack-ssl" "3.5.9.19") (:version "concurrency-protocol" "0.1.1")
                (:version "crypto-protocol" "0.5.1") "crypto-backend-ironclad"
                "encoding-protocol")

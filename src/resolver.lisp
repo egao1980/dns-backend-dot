@@ -215,15 +215,21 @@ DNS-TRANSPORT-ERROR."
                    (setf raw (io-socket:socket-connect target (dot-server-port server)
                                                        :connect-timeout timeout))
                    (flet ((handshake ()
+                            ;; cl+ssl on the descriptor where RAW has one (SBCL sockets), else
+                            ;; on RAW through cl+ssl's Lisp BIO (other Lisps): io-socket's WRAP-TLS
                             (with-slots (certificate key password) resolver
-                              (cl+ssl:make-ssl-client-stream
-                               (io-socket:deadline-stream-fd raw)
-                               :hostname (dot-server-name server)
-                               ;; checked by %authenticate, with cl-stack-ssl
-                               :verify nil
-                               :certificate (and certificate (namestring certificate))
-                               :key (and key (namestring key))
-                               :password password))))
+                              (let ((fd (io-socket:deadline-stream-fd raw))
+                                    (options (list :hostname (dot-server-name server)
+                                                   ;; checked by %authenticate, with cl-stack-ssl
+                                                   :verify nil
+                                                   :certificate (and certificate (namestring certificate))
+                                                   :key (and key (namestring key))
+                                                   :password password)))
+                                (if fd
+                                    (apply #'cl+ssl:make-ssl-client-stream fd options)
+                                    (io-socket:with-tls-io
+                                        (apply #'cl+ssl:make-ssl-client-stream raw :unwrap-stream-p nil
+                                               options)))))))
                      (setf ssl (cl+ssl:with-global-context ((%ssl-context resolver))
                                  (handshake))))
                    (when authenticate

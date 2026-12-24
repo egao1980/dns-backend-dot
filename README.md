@@ -112,6 +112,7 @@ Live queries to Cloudflare and Quad9 only with `DNS_LIVE_TESTS=1`.
 ## Changes
 
 - 0.4.0: `make-designated-resolver` for `dot-designation` (DDR, RFC 9462); `:certificate-address` on servers; dns-protocol 0.11.0, cl-stack-ssl 3.5.9.19 floors (#11).
+- 0.4.0: the client handshake runs over cl+ssl's Lisp BIO where the socket has no descriptor, so the backend and its tests run on Miser, CCL and the other non-SBCL Lisps; io-socket 0.13.0 floor (#6).
 - 0.3.0: `:cache` (#8); responses checked with dns-protocol's `response-matches-query-p`, local copy dropped, dns-protocol 0.9.0 floor (#9).
 - 0.2.0: all waiters woken on hand-over and on a dead connection; ids of a failed call no longer leak (#3); CSPRNG ids (dns-protocol 0.4.0); question-less replies refused unless bare errors; `dot-resolver-in-flight`; locks and condition variables from concurrency-protocol.
 - 0.1.0: first release.
