@@ -39,6 +39,20 @@
         (resolve "a.test" :a :resolver r)
         (ok (null (second (first (ts-queries srv)))))))))
 
+(deftest answer-cache
+  (testing "#8: two resolves, one exchange"
+    (with-dot-server (srv)
+      (with-resolver (r (list (local-server srv)) :cache t)
+        (ok (typep (resolver-cache r) 'dns-cache))
+        (ok (equal '("192.0.2.1") (addresses (resolve "a.test" :a :resolver r))))
+        (ok (equal '("192.0.2.1") (addresses (resolve "a.test" :a :resolver r))))
+        (ok (= 1 (length (ts-queries srv))))
+        (ok (= 1 (dns-cache-hits (resolver-cache r)))))))
+  (testing "no cache by default"
+    (with-dot-server (srv)
+      (with-resolver (r (list (local-server srv)))
+        (ok (null (resolver-cache r)))))))
+
 (deftest pipelined-queries
   (with-dot-server (srv :batch 3)
     (with-resolver (r (list (local-server srv)))

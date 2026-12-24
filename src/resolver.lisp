@@ -70,15 +70,16 @@ ADDRESSES (\"9.9.9.9\" …) when given."
 (defun make-dot-resolver (servers &rest keys &key ca-file certificate key password pins
                                                   (padding 128) (privacy :strict) fallback
                                                   (timeout 5) (attempts 2) lifetime rotate
-                                                  search (ndots 1))
+                                                  search (ndots 1) cache)
   "A DOT-RESOLVER over SERVERS, each a name (\"dns.quad9.net\"), a list
 (name :addresses (\"9.9.9.9\") :port 853 :pins (\"base64\")) or a
 DOT-SERVER. PINS applies to servers without pins of their own.
 CA-FILE: trust these CAs instead of the OS store. CERTIFICATE / KEY /
 PASSWORD: a client certificate. PADDING: block size for queries (RFC 8467;
 NIL: none). PRIVACY :STRICT (default) or :OPPORTUNISTIC with an optional
-plain FALLBACK resolver (see SERVER-RESOLVER)."
-  (declare (ignore padding privacy fallback timeout attempts lifetime rotate search ndots))
+plain FALLBACK resolver (see SERVER-RESOLVER). CACHE: NIL (default), T (a
+fresh DNS-CACHE) or a DNS-CACHE to share."
+  (declare (ignore padding privacy fallback timeout attempts lifetime rotate search ndots cache))
   (let ((servers (mapcar (lambda (spec)
                            (let ((s (%server spec)))
                              (if (and pins (null (dot-server-pins s)))
@@ -242,27 +243,6 @@ DNS-TRANSPORT-ERROR."
       (error 'dns-transport-error :message "the server closed the connection"))
     buf))
 
-(defparameter *questionless-rcodes* '(:formerr :notimp :servfail :refused)
-  "Response codes with which a reply may leave out the question section. Such a
-reply carries no records and only makes the resolver ask elsewhere.")
-
-(defun %matches-p (query response)
-  "RESPONSE answers QUERY: QR set, same question (the id was matched when it was
-read). A reply with no question matches only with an error rcode of
-*QUESTIONLESS-RCODES* and empty answer and authority sections."
-  (and (dns-message-qr response)
-       (let ((q (dns-message-questions query)) (r (dns-message-questions response)))
-         (if (null r)
-             (and (member (dns-message-rcode response) *questionless-rcodes*)
-                  (null (dns-message-answers response))
-                  (null (dns-message-authority response)))
-             (and (= (length q) (length r))
-                  (every (lambda (a b)
-                           (and (name-equal (dns-question-name a) (dns-question-name b))
-                                (eql (dns-question-type a) (dns-question-type b))
-                                (eql (dns-question-class a) (dns-question-class b))))
-                         q r))))))
-
 (defun %forget (conn sent)
   "Drop the ids of the SENT messages from CONN's pending and response tables."
   (concurrency-protocol:with-lock ((dc-lock conn))
@@ -370,7 +350,7 @@ ids of every query sent here leave CONN's tables, and the waiters are woken."
            (setf sent (reverse sent))
            (prog1 (mapcar (lambda (query s)
                             (let ((response (%await conn s deadline)))
-                              (unless (%matches-p s response)
+                              (unless (response-matches-query-p s response)
                                 (error 'dns-format-error
                                        :message "response does not match the query"))
                               ;; the caller's id back
