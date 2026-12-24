@@ -70,15 +70,16 @@ ADDRESSES (\"9.9.9.9\" …) when given."
 (defun make-dot-resolver (servers &rest keys &key ca-file certificate key password pins
                                                   (padding 128) (privacy :strict) fallback
                                                   (timeout 5) (attempts 2) lifetime rotate
-                                                  search (ndots 1))
+                                                  search (ndots 1) cache)
   "A DOT-RESOLVER over SERVERS, each a name (\"dns.quad9.net\"), a list
 (name :addresses (\"9.9.9.9\") :port 853 :pins (\"base64\")) or a
 DOT-SERVER. PINS applies to servers without pins of their own.
 CA-FILE: trust these CAs instead of the OS store. CERTIFICATE / KEY /
 PASSWORD: a client certificate. PADDING: block size for queries (RFC 8467;
 NIL: none). PRIVACY :STRICT (default) or :OPPORTUNISTIC with an optional
-plain FALLBACK resolver (see SERVER-RESOLVER)."
-  (declare (ignore padding privacy fallback timeout attempts lifetime rotate search ndots))
+plain FALLBACK resolver (see SERVER-RESOLVER). CACHE: NIL (default), T (a
+fresh DNS-CACHE) or a DNS-CACHE to share."
+  (declare (ignore padding privacy fallback timeout attempts lifetime rotate search ndots cache))
   (let ((servers (mapcar (lambda (spec)
                            (let ((s (%server spec)))
                              (if (and pins (null (dot-server-pins s)))
