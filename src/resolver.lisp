@@ -18,7 +18,12 @@ against the certificate (RFC 8310 §8). Dialled when there are no ADDRESSES.")
               :documentation "Bootstrap IP addresses to dial instead of
 resolving NAME, so the resolver's own name needs no plain DNS lookup.")
    (pins :initarg :pins :initform '() :reader dot-server-pins
-         :documentation "SPKI SHA-256 pins (base64); the key must be one of them."))
+         :documentation "SPKI SHA-256 pins (base64); the key must be one of them.")
+   (certificate-address :initarg :certificate-address :initform nil
+                        :reader dot-server-certificate-address
+                        :documentation "An IP address (text) the certificate must
+also list as an IP address entry, NAME still checked: the plain resolver's IP
+of a verified DDR designation (RFC 9462 §4.2). NIL: no such check."))
   (:documentation "One DNS over TLS server."))
 
 (defmethod print-object ((s dot-server) stream)
@@ -26,13 +31,16 @@ resolving NAME, so the resolver's own name needs no plain DNS lookup.")
     (format stream "~a:~d~@[ via ~{~a~^, ~}~]" (dot-server-name s) (dot-server-port s)
             (dot-server-addresses s))))
 
-(defun make-dot-server (name &key (port 853) addresses pins)
+(defun make-dot-server (name &key (port 853) addresses pins certificate-address)
   "A DOT-SERVER for authentication NAME (\"dns.quad9.net\"), dialled at
-ADDRESSES (\"9.9.9.9\" …) when given."
+ADDRESSES (\"9.9.9.9\" …) when given. CERTIFICATE-ADDRESS: an IP address the
+certificate must list too (see DOT-SERVER-CERTIFICATE-ADDRESS)."
   (check-type name string)
+  (check-type certificate-address (or null string))
   (make-instance 'dot-server :name name :port port
                              :addresses (if (listp addresses) addresses (list addresses))
-                             :pins (if (listp pins) pins (list pins))))
+                             :pins (if (listp pins) pins (list pins))
+                             :certificate-address certificate-address))
 
 (defun %server (spec)
   (etypecase spec
@@ -86,7 +94,8 @@ fresh DNS-CACHE) or a DNS-CACHE to share."
                                  (make-dot-server (dot-server-name s)
                                                   :port (dot-server-port s)
                                                   :addresses (dot-server-addresses s)
-                                                  :pins pins)
+                                                  :pins pins
+                                                  :certificate-address (dot-server-certificate-address s))
                                  s)))
                          (if (listp servers) servers (list servers)))))
     (apply #'make-instance 'dot-resolver
@@ -95,6 +104,27 @@ fresh DNS-CACHE) or a DNS-CACHE to share."
            (loop for (k v) on keys by #'cddr
                  unless (member k '(:ca-file :certificate :key :password :pins))
                    append (list k v)))))
+
+(defmethod make-designated-resolver ((d dot-designation) &rest keys &key privacy
+                                     &allow-other-keys)
+  "A DOT-RESOLVER for D (RFC 9462): DESIGNATION-TARGET as the name, its port
+and addresses. :VERIFIED: privacy :STRICT whatever PRIVACY says, and the
+certificate must list DESIGNATION-RESOLVER-ADDRESS. :OPPORTUNISTIC: privacy
+:OPPORTUNISTIC, same checks, a DNS-PRIVACY-DOWNGRADE when they fail. Other
+KEYS go to MAKE-DOT-RESOLVER."
+  (declare (ignore privacy))
+  (let ((server (make-dot-server (designation-target d)
+                                 :port (designation-port d)
+                                 :addresses (mapcar #'ip-protocol:ip-string
+                                                    (designation-addresses d))
+                                 :certificate-address (ip-protocol:ip-string
+                                                       (designation-resolver-address d)))))
+    (apply #'make-dot-resolver (list server)
+           :privacy (ecase (designation-mode d)
+                      (:verified :strict)
+                      (:opportunistic :opportunistic))
+           (loop for (k v) on keys by #'cddr
+                 unless (eq k :privacy) append (list k v)))))
 
 (defun close-dot-resolver (resolver)
   "Close RESOLVER's connections and free its TLS context."
@@ -138,10 +168,12 @@ opportunistic retry can go on without the check."
 
 (defun %authenticate (server ssl-stream)
   "Check SERVER's certificate on SSL-STREAM as cl+ssl's :verify :required
-would (cl-stack-ssl:ssl-verify-peer: present, chain, name), then its pins.
+would (cl-stack-ssl:ssl-verify-peer: present, chain, name), then that it lists
+SERVER's certificate address if it has one, then its pins.
 Signals DNS-TLS-AUTHENTICATION-ERROR or DNS-TLS-PIN-ERROR."
   (let* ((ssl (cl-stack-ssl:ssl-stream-handle ssl-stream))
-         (der (cl-stack-ssl:ssl-peer-certificate ssl)))
+         (der (cl-stack-ssl:ssl-peer-certificate ssl))
+         (ip (dot-server-certificate-address server)))
     (unless der
       (error 'dns-tls-authentication-error :server server
                                            :message "the server sent no certificate"))
@@ -152,6 +184,12 @@ Signals DNS-TLS-AUTHENTICATION-ERROR or DNS-TLS-PIN-ERROR."
                :message (if (cl-stack-ssl:ssl-verify-error-code e)
                             "certificate not trusted"
                             "certificate is not for this name"))))
+    (when ip
+      (handler-case (cl-stack-ssl:ssl-verify-peer ssl ip)
+        (cl-stack-ssl:ssl-verify-error (e)
+          (error 'dns-tls-authentication-error
+                 :server server :cause e
+                 :message (format nil "certificate does not list ~A" ip)))))
     (%check-pins server der)))
 
 (defun %check-pins (server der)
@@ -177,15 +215,21 @@ DNS-TRANSPORT-ERROR."
                    (setf raw (io-socket:socket-connect target (dot-server-port server)
                                                        :connect-timeout timeout))
                    (flet ((handshake ()
+                            ;; cl+ssl on the descriptor where RAW has one (SBCL sockets), else
+                            ;; on RAW through cl+ssl's Lisp BIO (other Lisps): io-socket's WRAP-TLS
                             (with-slots (certificate key password) resolver
-                              (cl+ssl:make-ssl-client-stream
-                               (io-socket:deadline-stream-fd raw)
-                               :hostname (dot-server-name server)
-                               ;; checked by %authenticate, with cl-stack-ssl
-                               :verify nil
-                               :certificate (and certificate (namestring certificate))
-                               :key (and key (namestring key))
-                               :password password))))
+                              (let ((fd (io-socket:deadline-stream-fd raw))
+                                    (options (list :hostname (dot-server-name server)
+                                                   ;; checked by %authenticate, with cl-stack-ssl
+                                                   :verify nil
+                                                   :certificate (and certificate (namestring certificate))
+                                                   :key (and key (namestring key))
+                                                   :password password)))
+                                (if fd
+                                    (apply #'cl+ssl:make-ssl-client-stream fd options)
+                                    (io-socket:with-tls-io
+                                        (apply #'cl+ssl:make-ssl-client-stream raw :unwrap-stream-p nil
+                                               options)))))))
                      (setf ssl (cl+ssl:with-global-context ((%ssl-context resolver))
                                  (handshake))))
                    (when authenticate

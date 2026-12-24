@@ -8,6 +8,6 @@
    #:dot-resolver #:make-dot-resolver #:close-dot-resolver
    #:query-pipelined
    ;; pins
-   #:spki-pin #:certificate-der-spki-pin #:dot-resolver-in-flight))
+   #:spki-pin #:certificate-der-spki-pin #:dot-resolver-in-flight #:dot-server-certificate-address))
 
 (in-package #:dns-backend-dot)

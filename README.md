@@ -30,6 +30,25 @@ A server is a name, `("name" :addresses (…) :port 853 :pins (…))`, or a
   server's key must be one of them. `spki-pin` computes one from a
   certificate file or DER octets, with crypto-protocol; it matches
   `openssl x509 -pubkey | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64`.
+- `:certificate-address`: an IP the certificate must also list as an IP
+  address entry (the name is still checked). Set by DDR, below.
+
+## Designated resolvers (DDR, RFC 9462)
+
+With dns-backend-dot loaded, `dns-protocol:make-designated-resolver` turns a
+`dot-designation` (from `discover-designated-resolvers`, or used by
+`make-ddr-resolver`) into a `dot-resolver`: the TargetName as the server name,
+its port and addresses.
+
+- `:verified`: privacy `:strict` whatever the caller asked; the certificate
+  must name the TargetName and list the plain resolver's IP (RFC 9462 §4.2).
+- `:opportunistic`: privacy `:opportunistic`, same checks; when they fail the
+  query goes on encrypted with a `dns-privacy-downgrade`.
+- Other keys go to `make-dot-resolver`.
+
+```lisp
+(make-ddr-resolver plain "192.168.1.1" :initargs '(:timeout 2))
+```
 
 ## Options (`make-dot-resolver`)
 
@@ -80,17 +99,20 @@ A loopback DoT server inside the suite (io-socket `tls-accept`, a test CA in
 `tests/certs/`) answers from a small zone: padding on the wire, reuse,
 pipelining out of order, threads on one connection, wrong name, untrusted CA,
 pins, mutual TLS, failover from a dead server, timeouts, strict and
-opportunistic mode, search list.
+opportunistic mode, search list, DDR designations (verified and
+opportunistic).
 
 Live queries to Cloudflare and Quad9 only with `DNS_LIVE_TESTS=1`.
 
 ## Not yet
 
-- DNS over QUIC (RFC 9250), discovery of encrypted resolvers (DDR, RFC 9462).
+- DNS over QUIC (RFC 9250).
 - Authentication name as an IP address (SNI is a host name).
 
 ## Changes
 
+- 0.4.0: `make-designated-resolver` for `dot-designation` (DDR, RFC 9462); `:certificate-address` on servers; dns-protocol 0.11.0, cl-stack-ssl 3.5.9.19 floors (#11).
+- 0.4.0: the client handshake runs over cl+ssl's Lisp BIO where the socket has no descriptor, so the backend and its tests run on Miser, CCL and the other non-SBCL Lisps; io-socket 0.13.0 floor (#6).
 - 0.3.0: `:cache` (#8); responses checked with dns-protocol's `response-matches-query-p`, local copy dropped, dns-protocol 0.9.0 floor (#9).
 - 0.2.0: all waiters woken on hand-over and on a dead connection; ids of a failed call no longer leak (#3); CSPRNG ids (dns-protocol 0.4.0); question-less replies refused unless bare errors; `dot-resolver-in-flight`; locks and condition variables from concurrency-protocol.
 - 0.1.0: first release.
