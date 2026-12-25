@@ -208,39 +208,37 @@ DNS-TRANSPORT-ERROR."
   (let ((targets (or (dot-server-addresses server) (list (dot-server-name server))))
         (failure nil))
     (dolist (target targets)
-      (let ((raw nil) (ssl nil) (ok nil))
+      (let ((raw nil) (tls nil) (ok nil))
         (unwind-protect
              (handler-case
                  (io-socket:with-io-deadline (timeout)
                    (setf raw (io-socket:socket-connect target (dot-server-port server)
                                                        :connect-timeout timeout))
-                   (flet ((handshake ()
-                            ;; cl+ssl on the descriptor where RAW has one (SBCL sockets), else
-                            ;; on RAW through cl+ssl's Lisp BIO (other Lisps): io-socket's WRAP-TLS
-                            (with-slots (certificate key password) resolver
-                              (let ((fd (io-socket:deadline-stream-fd raw))
-                                    (options (list :hostname (dot-server-name server)
-                                                   ;; checked by %authenticate, with cl-stack-ssl
-                                                   :verify nil
-                                                   :certificate (and certificate (namestring certificate))
-                                                   :key (and key (namestring key))
-                                                   :password password)))
-                                (if fd
-                                    (apply #'cl+ssl:make-ssl-client-stream fd options)
-                                    (io-socket:with-tls-io
-                                        (apply #'cl+ssl:make-ssl-client-stream raw :unwrap-stream-p nil
-                                               options)))))))
-                     (setf ssl (cl+ssl:with-global-context ((%ssl-context resolver))
-                                 (handshake))))
+                   ;; WRAP-TLS-CLIENT picks the transport (descriptor or Lisp BIO);
+                   ;; *IO-DEADLINE* bounds the handshake
+                   (setf tls (cl+ssl:with-global-context ((%ssl-context resolver))
+                               (with-slots (certificate key password) resolver
+                                 (io-socket:wrap-tls-client
+                                  raw :hostname (dot-server-name server)
+                                  ;; checked by %authenticate, with cl-stack-ssl
+                                  :verify nil
+                                  :certificate (and certificate (namestring certificate))
+                                  :key (and key (namestring key))
+                                  :password password
+                                  :handshake-timeout nil))))
                    (when authenticate
-                     (%authenticate server ssl))
-                   (let ((tls (io-socket:wrap-tls ssl raw)))
-                     (setf ok t)
-                     (return-from %dial
-                       (make-dot-connection :tls tls :authenticated authenticate))))
+                     (%authenticate server (io-socket:tls-stream-ssl-stream tls)))
+                   (setf ok t)
+                   (return-from %dial
+                     (make-dot-connection :tls tls :authenticated authenticate)))
                (dns-error (e) (setf failure e))
                (io-socket:io-timeout (e)
                  (setf failure (make-condition 'dns-timeout :seconds timeout :cause e)))
+               (io-socket:tls-handshake-error (e)
+                 (setf failure (make-condition 'dns-tls-error
+                                               :server server
+                                               :cause (or (io-socket:io-socket-error-cause e) e)
+                                               :message "TLS handshake failed")))
                ((or cl-stack-ssl:cl+ssl-error cl-stack-ssl:ssl-io-error) (e)
                  (setf failure (make-condition 'dns-tls-error :server server :cause e
                                                               :message "TLS handshake failed")))
@@ -248,8 +246,8 @@ DNS-TRANSPORT-ERROR."
                  (setf failure (make-condition 'dns-transport-error :server server :cause e
                                                                     :message "connection failed"))))
           (unless ok
-            (when ssl (ignore-errors (close ssl)))
-            (when raw (ignore-errors (close raw :abort t)))))))
+            (cond (tls (ignore-errors (close tls :abort t)))
+                  (raw (ignore-errors (close raw :abort t))))))))
     (error failure)))
 
 (defun %kill (conn condition)
